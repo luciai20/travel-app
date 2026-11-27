@@ -1,0 +1,64 @@
+# How the app uses Claude.
+# Edits apply on the next request; no restart needed.
+#
+# Every task inherits `defaults` and can override any key.
+#
+#   model       Claude model ID. Examples: claude-opus-5-5 (default, strongest
+#               Opus), claude-sonnet-5-5 (faster, cheaper), claude-haiku-5-5
+#               (fastest, cheapest), claude-fable-5-2 (most capable, priciest).
+#   effort      low | medium | high | xhigh | max. How much the model thinks before
+#               answering. Higher = better reasoning, slower, more tokens.
+#   max_tokens  Hard cap on the length of one response (thinking included).
+#   fallbacks   "default" = if a safety check declines the request, the API
+#               retries on a suitable fallback model. null = no fallback
+#               (set null for Haiku, which has no server-side fallback).
+#
+# Prompt templates use $name placeholders (e.g. $preferences). Write $$ for a
+# literal dollar sign. Curly braces are safe to use.
+
+defaults:
+  model: claude-opus-5-5
+  effort: medium
+  max_tokens: 8000
+  fallbacks: default
+
+tasks:
+  # "Ask AI which trip to pick" button in the planner.
+  trip_advice:
+    effort: low
+    max_tokens: 4000
+    max_options: 25        # how many of the cheapest priced trips Claude sees
+    system: |
+      You are a practical travel advisor. You help people choose between flight
+      itineraries that have already been priced. Be concrete, honest about
+      trade-offs, and brief. Never invent flights or prices that aren't in the data.
+    prompt: |
+      The traveler flies out from their home airport into one city and flies home
+      from a city they chose (it may be different).
+
+      Their preferences:
+      $preferences
+
+      Priced options, best first. Each total is two one-way fares added together:
+      $options
+
+      Recommend the best option and one or two alternatives. Weigh price against
+      trip length, number of stops, and awkward departure/arrival times. Say so if
+      the cheapest option has a real downside. If they gave a budget, respect it.
+      Keep it under $max_words words, plain text, no tables.
+    max_words: 200
+
+  # The older multi-leg agent endpoint (POST /api/agent/cheapest-trip), where
+  # Claude decides which flight searches to run itself.
+  multi_leg_agent:
+    effort: medium
+    max_tokens: 16000
+    max_turns: 8           # safety cap on search -> think -> search rounds
+    system: |
+      You plan multi-leg trips. Use the search_flights tool for every leg; never
+      guess prices. Search legs in parallel when you can.
+    prompt: |
+      Find the cheapest flights for this multi-leg trip ($adults adult(s)):
+      $legs
+
+      Search each leg, then summarise the best option per leg and the total trip cost.

@@ -1,0 +1,28 @@
+# How flights are searched, filtered and ranked.
+# Edits apply on the next request; no restart needed.
+
+duffel:
+  cabin_class: economy          # economy | premium_economy | business | first
+  max_connections: null         # 0 = nonstop only, 1, 2, or null for no limit (asked of Duffel directly)
+  offers_considered: 50         # how many offers per search to look through when picking the best one
+
+limits:
+  max_searches: 60              # most flight searches one planner request may run
+  parallel_workers: 6           # searches run at the same time
+  cache_minutes: 15             # reuse an identical search's result for this long
+
+# Offers that fail a filter are ignored. null = no filter.
+filters:
+  max_stops: null               # e.g. 1
+  max_duration_hours: null      # e.g. 14
+  earliest_departure_hour: null # 0-23, local time at the departure airport, e.g. 7
+  latest_arrival_hour: null     # 0-23, local time at the arrival airport, e.g. 23
+
+# How "best" is decided. Each flight gets a score = price + penalties, and the
+# lowest score wins. Leave all penalties at 0 for pure cheapest-first.
+# Penalties are in the fare's currency (e.g. USD).
+ranking:
+  per_stop: 0                   # e.g. 40 = a nonstop is worth $40 more than a 1-stop
+  per_flight_hour: 0            # e.g. 10 = each extra hour in the air "costs" $10
+  red_eye: 0                    # added when a flight departs between red_eye_hours
+  red_eye_hours: [0, 5]         # [start, end) local departure hour
