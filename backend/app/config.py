@@ -53,6 +53,15 @@ def llm_task(task: str) -> dict:
     return merged
 
 
+def alliances() -> dict:
+    """Airline IATA code -> alliance name."""
+    out = {}
+    for name, codes in (load("alliances") or {}).items():
+        for code in codes or []:
+            out[str(code).upper()] = name
+    return out
+
+
 def search() -> dict:
     cfg = load("search")
     return {

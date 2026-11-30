@@ -34,18 +34,24 @@ tasks:
       trade-offs, and brief. Never invent flights or prices that aren't in the data.
     prompt: |
       The traveler flies out from their home airport into one city and flies home
-      from a city they chose (it may be different).
+      from a city they chose. When those cities differ, there is also a middle
+      flight between them (middle_flight), after middle_nights nights in the first city.
 
-      Their preferences:
+      Their preferences (airline_pref "partners" means they asked for every flight
+      on the same airline or alliance; "cheapest" means any airline):
       $preferences
 
-      Priced options, best first. Each total is two one-way fares added together:
+      Priced options, best first. Each total is the one-way fares added together.
+      same_airline_or_alliance names the airline or alliance when every flight
+      matches; other_option shows the price under the other airline preference.
       $options
 
       Recommend the best option and one or two alternatives. Weigh price against
-      trip length, number of stops, and awkward departure/arrival times. Say so if
-      the cheapest option has a real downside. If they gave a budget, respect it.
-      Keep it under $max_words words, plain text, no tables.
+      trip length, number of stops, awkward departure/arrival times, and whether
+      staying on one airline or alliance is worth the price difference (simpler
+      rebooking, miles and status). Say so if the cheapest option has a real
+      downside. If they gave a budget, respect it. Keep it under $max_words words,
+      plain text, no tables.
     max_words: 200
 
   # The older multi-leg agent endpoint (POST /api/agent/cheapest-trip), where

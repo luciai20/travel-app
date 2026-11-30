@@ -1,0 +1,14 @@
+# Airline alliances, used by the "Same airline or partners" option.
+# Airlines are listed by their 2-letter IATA code.
+# Membership changes over time; edit freely. Airlines not listed here only
+# count as a "partner" of themselves (i.e. same airline).
+# Edits apply on the next request; no restart needed.
+
+Star Alliance:
+  [A3, AC, AI, AV, BR, CA, CM, ET, LH, LO, LX, MS, NH, NZ, OS, OU, OZ, SA, SN, SQ, TG, TK, TP, UA, ZH]
+
+oneworld:
+  [AA, AS, AT, AY, BA, CX, FJ, I2, IB, JL, MH, QF, QR, RJ, UL, WY]
+
+SkyTeam:
+  [AF, AM, AR, CI, DL, GA, KE, KL, KQ, ME, MF, MU, RO, SK, SV, UX, VN, VS]

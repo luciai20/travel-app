@@ -109,6 +109,7 @@ def duffel_offers(origin: str, destination: str, date: str, adults: int, scfg: d
             "price": float(o["total_amount"]),
             "currency": o["total_currency"],
             "airline": o["owner"]["name"],
+            "airline_code": o["owner"].get("iata_code"),
             "duration": s["duration"],
             "stops": len(s["segments"]) - 1,
             "departure": s["segments"][0]["departing_at"],
@@ -268,13 +269,14 @@ def find_cheapest_trip(trip: TripRequest):
 
 # --- Trip planner: home -> fly into A -> fly home from B, flexible dates ---
 
-_leg_cache = {}  # (origin, destination, date, adults, settings) -> (timestamp, best_offer_or_None)
+_leg_cache = {}  # (origin, destination, date, adults, settings) -> (timestamp, offers)
 _cache_lock = threading.Lock()
+OFFERS_KEPT_PER_LEG = 30
 
 
-def best_leg(origin: str, destination: str, date: str, adults: int, scfg: dict):
-    """Best-scoring offer for a leg, cached. The cache key includes the search
-    settings, so changing search.yaml never returns stale picks."""
+def leg_offers(origin: str, destination: str, date: str, adults: int, scfg: dict) -> list:
+    """Filtered offers for a leg, best score first, cached. The cache key includes
+    the search settings, so changing search.yaml never returns stale picks."""
     settings_key = json.dumps(scfg, sort_keys=True)
     key = (origin, destination, date, adults, settings_key)
     ttl = float(scfg["limits"].get("cache_minutes", 15)) * 60
@@ -283,11 +285,77 @@ def best_leg(origin: str, destination: str, date: str, adults: int, scfg: dict):
         hit = _leg_cache.get(key)
         if hit and now - hit[0] < ttl:
             return hit[1]
-    offers = ranked_offers(origin, destination, date, adults, scfg)
-    best = {**offers[0], "origin": origin, "destination": destination, "date": date} if offers else None
+    offers = [
+        {**o, "origin": origin, "destination": destination, "date": date}
+        for o in ranked_offers(origin, destination, date, adults, scfg)[:OFFERS_KEPT_PER_LEG]
+    ]
     with _cache_lock:
-        _leg_cache[key] = (now, best)
+        _leg_cache[key] = (now, offers)
+    return offers
+
+
+def airline_group(offer: dict, alliance_of: dict):
+    """(group key, label) used to match 'same airline or partners'."""
+    code = (offer.get("airline_code") or "").upper()
+    if code in alliance_of:
+        return alliance_of[code], alliance_of[code]
+    return f"airline:{code or offer['airline']}", offer["airline"]
+
+
+def best_per_group(offers: list, alliance_of: dict) -> dict:
+    """group key -> (best offer in that group, label). Offers are already best-first."""
+    out = {}
+    for o in offers:
+        key, label = airline_group(o, alliance_of)
+        out.setdefault(key, (o, label))
+    return out
+
+
+def combine(flights: list, group_label=None):
+    if any(f["currency"] != flights[0]["currency"] for f in flights):
+        return None
+    return {
+        "flights": flights,
+        "total": round(sum(f["price"] for f in flights), 2),
+        "score": round(sum(f["score"] for f in flights), 2),
+        "currency": flights[0]["currency"],
+        "group": group_label,
+    }
+
+
+def cheapest_option(legs: list, alliance_of: dict):
+    flights = [offers[0] for offers in legs]
+    groups = {airline_group(f, alliance_of) for f in flights}
+    label = next(iter(groups))[1] if len(groups) == 1 else None  # cheapest mix happens to match
+    return combine(flights, group_label=label)
+
+
+def partner_option(legs: list, alliance_of: dict):
+    """Cheapest combination where every flight is the same airline or alliance."""
+    per_leg = [best_per_group(offers, alliance_of) for offers in legs]
+    common = set(per_leg[0]).intersection(*per_leg[1:])
+    best = None
+    for g in common:
+        opt = combine([leg[g][0] for leg in per_leg], group_label=per_leg[0][g][1])
+        if opt and (best is None or (opt["score"], opt["total"]) < (best["score"], best["total"])):
+            best = opt
     return best
+
+
+def _option_view(opt):
+    """Shape an option for the frontend: outbound / middle (or None) / inbound."""
+    if not opt:
+        return None
+    f = opt["flights"]
+    return {
+        "total": opt["total"],
+        "score": opt["score"],
+        "currency": opt["currency"],
+        "group": opt["group"],
+        "outbound": f[0],
+        "middle": f[1] if len(f) == 3 else None,
+        "inbound": f[-1],
+    }
 
 
 class PlanRequest(BaseModel):
@@ -300,6 +368,8 @@ class PlanRequest(BaseModel):
     max_nights: int
     adults: int = 1
     budget: Optional[float] = None
+    middle_nights: Optional[int] = None   # nights in the first city before the middle flight
+    airline_pref: str = "cheapest"        # "cheapest" | "partners"
 
 
 def _codes(items):
@@ -309,6 +379,7 @@ def _codes(items):
 @app.post("/api/plan")
 def plan_trip(req: PlanRequest):
     scfg = config.search()
+    alliance_of = config.alliances()
     limits = scfg["limits"]
     max_searches = int(limits.get("max_searches", 60))
 
@@ -326,17 +397,29 @@ def plan_trip(req: PlanRequest):
         raise HTTPException(400, "Latest departure must be on or after earliest departure.")
     if req.min_nights < 1 or req.max_nights < req.min_nights:
         raise HTTPException(400, "Trip length must be at least 1 night, and max ≥ min.")
+    if req.airline_pref not in ("cheapest", "partners"):
+        raise HTTPException(400, "airline_pref must be 'cheapest' or 'partners'.")
 
     depart_dates = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)]
     nights_range = list(range(req.min_nights, req.max_nights + 1))
     pairs = [(d, r) for d in dests for r in (returns or [d])]
+    has_middle = any(d != r for d, r in pairs)
+
+    middle_nights = req.middle_nights if req.middle_nights is not None else max(1, req.min_nights // 2)
+    if has_middle and not (1 <= middle_nights < req.max_nights):
+        raise HTTPException(400, f"Nights in the first city must be between 1 and {req.max_nights - 1}.")
 
     out_legs = {(home, d, dd.isoformat()) for d in dests for dd in depart_dates}
+    mid_legs = {
+        (d, r, (dd + timedelta(days=middle_nights)).isoformat())
+        for d, r in pairs if d != r for dd in depart_dates
+    }
     ret_legs = {
         (r, home, (dd + timedelta(days=n)).isoformat())
-        for _, r in pairs for dd in depart_dates for n in nights_range
+        for d, r in pairs for dd in depart_dates for n in nights_range
+        if d == r or n > middle_nights
     }
-    all_legs = sorted(out_legs | ret_legs)
+    all_legs = sorted(out_legs | mid_legs | ret_legs)
     if len(all_legs) > max_searches:
         raise HTTPException(
             400,
@@ -346,38 +429,48 @@ def plan_trip(req: PlanRequest):
 
     results, errors = {}, []
     with ThreadPoolExecutor(max_workers=int(limits.get("parallel_workers", 6))) as pool:
-        futures = {pool.submit(best_leg, o, d, dt, req.adults, scfg): (o, d, dt) for o, d, dt in all_legs}
+        futures = {pool.submit(leg_offers, o, d, dt, req.adults, scfg): (o, d, dt) for o, d, dt in all_legs}
         for f in as_completed(futures):
             leg = futures[f]
             try:
                 results[leg] = f.result()
             except Exception as e:
-                results[leg] = None
+                results[leg] = []
                 errors.append(f"{leg[0]}→{leg[1]} {leg[2]}: {e}")
 
-    trips = []
+    trips, no_partner_match = [], 0
     for dest, ret in pairs:
+        middle = dest != ret
         for dd in depart_dates:
-            out = results.get((home, dest, dd.isoformat()))
-            if not out:
-                continue
+            out = results.get((home, dest, dd.isoformat())) or []
+            mid = results.get((dest, ret, (dd + timedelta(days=middle_nights)).isoformat())) or [] if middle else None
             for n in nights_range:
-                back = results.get((ret, home, (dd + timedelta(days=n)).isoformat()))
-                if not back or back["currency"] != out["currency"]:
+                if middle and n <= middle_nights:
                     continue
-                total = round(out["price"] + back["price"], 2)
+                back = results.get((ret, home, (dd + timedelta(days=n)).isoformat())) or []
+                legs = [out, mid, back] if middle else [out, back]
+                if any(not offers for offers in legs):
+                    continue
+
+                cheap = cheapest_option(legs, alliance_of)
+                partner = partner_option(legs, alliance_of)
+                chosen, other = (partner, cheap) if req.airline_pref == "partners" else (cheap, partner)
+                if not chosen:
+                    no_partner_match += req.airline_pref == "partners"
+                    continue
+
+                view = _option_view(chosen)
                 trips.append({
                     "destination": dest,
                     "return_from": ret,
                     "depart_date": dd.isoformat(),
-                    "return_date": back["date"],
+                    "middle_date": view["middle"]["date"] if view["middle"] else None,
+                    "return_date": view["inbound"]["date"],
                     "nights": n,
-                    "total": total,
-                    "score": round(out["score"] + back["score"], 2),
-                    "currency": out["currency"],
-                    "within_budget": req.budget is None or total <= req.budget,
-                    "outbound": out,
-                    "inbound": back,
+                    "middle_nights": middle_nights if middle else None,
+                    **view,
+                    "within_budget": req.budget is None or view["total"] <= req.budget,
+                    "alternative": _option_view(other),
                 })
     trips.sort(key=lambda t: (t["score"], t["total"]))
 
@@ -386,6 +479,9 @@ def plan_trip(req: PlanRequest):
     return {
         "searched": len(all_legs),
         "ranked_by": "score" if uses_penalties else "price",
+        "airline_pref": req.airline_pref,
+        "middle_nights": middle_nights if has_middle else None,
+        "no_partner_match": no_partner_match,
         "trips": trips,
         "errors": errors[:5],
     }
@@ -402,14 +498,25 @@ def plan_advice(req: AdviceRequest):
     if not req.trips:
         raise HTTPException(400, "Run a search first.")
     cfg = config.llm_task("trip_advice")
-    leg_keys = ("airline", "stops", "duration", "departure", "arrival")
-    options = [
-        {k: t[k] for k in ("destination", "return_from", "depart_date", "return_date",
-                           "nights", "total", "currency", "within_budget")}
-        | {"outbound": {k: t["outbound"][k] for k in leg_keys},
-           "inbound": {k: t["inbound"][k] for k in leg_keys}}
-        for t in req.trips[: int(cfg.get("max_options", 25))]
-    ]
+    leg_keys = ("origin", "destination", "airline", "stops", "duration", "departure", "arrival", "price")
+
+    def legs_of(o):
+        legs = {"outbound": {k: o["outbound"][k] for k in leg_keys}}
+        if o.get("middle"):
+            legs["middle_flight"] = {k: o["middle"][k] for k in leg_keys}
+        legs["homeward"] = {k: o["inbound"][k] for k in leg_keys}
+        return legs
+
+    options = []
+    for t in req.trips[: int(cfg.get("max_options", 25))]:
+        item = {k: t.get(k) for k in ("destination", "return_from", "depart_date", "middle_date", "return_date",
+                                      "nights", "middle_nights", "total", "currency", "within_budget")}
+        item["same_airline_or_alliance"] = t.get("group")
+        item.update(legs_of(t))
+        alt = t.get("alternative")
+        if alt:
+            item["other_option"] = {"total": alt["total"], "same_airline_or_alliance": alt.get("group")}
+        options.append(item)
     prompt = render(
         cfg["prompt"],
         preferences=json.dumps(req.preferences, indent=2),
